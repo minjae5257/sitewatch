@@ -350,34 +350,39 @@ def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, heigh
 _DNS_LOCK = threading.Lock()
 
 
+def _address_family(url: str) -> int:
+    """재생 주소에 박힌 IP와 같은 쪽으로 붙어야 유튜브가 조각을 준다."""
+    if "/ip/" not in url:
+        return socket.AF_INET
+    ip = urllib.parse.unquote(url.split("/ip/", 1)[1].split("/", 1)[0])
+    return socket.AF_INET6 if ":" in ip else socket.AF_INET
+
+
 @contextmanager
-def _force_ipv4_dns():
-    """유튜브가 재생 주소를 발급한 IP와 같은 IPv4로 조각을 받는다."""
+def _force_family(family: int):
     with _DNS_LOCK:
         original = socket.getaddrinfo
 
-        def ipv4_only(host, port, family=0, socktype=0, proto=0, flags=0):
-            if family in (0, socket.AF_UNSPEC, socket.AF_INET6):
-                family = socket.AF_INET
+        def locked(host, port, _family=0, socktype=0, proto=0, flags=0):
             return original(host, port, family, socktype, proto, flags)
 
-        socket.getaddrinfo = ipv4_only
+        socket.getaddrinfo = locked
         try:
             yield
         finally:
             socket.getaddrinfo = original
 
 
-def _ipv4_get(url: str, headers: dict, timeout: float = 15, limit: int = 8_000_000) -> bytes:
+def _http_get(url: str, headers: dict, timeout: float = 15, limit: int = 8_000_000, family: int | None = None) -> bytes:
     request = urllib.request.Request(url, headers=headers)
-    with _force_ipv4_dns():
+    with _force_family(socket.AF_INET if family is None else family):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read(limit)
 
 
 def _is_hls_playlist(url: str, headers: dict) -> bool:
     try:
-        body = _ipv4_get(url, headers, timeout=12, limit=256)
+        body = _http_get(url, headers, timeout=12, limit=256, family=_address_family(url))
     except Exception as exc:
         raise RuntimeError(f"재생 목록을 받지 못했습니다: {exc}") from exc
     return body.lstrip().startswith(b"#EXTM3U")
@@ -417,12 +422,14 @@ def _hls_targets(text: str, base: str) -> tuple[list[str], str | None]:
 def _pump_hls(url: str, headers: dict, stdin, stop: threading.Event, errors: list[str]) -> None:
     seen: set[str] = set()
     current = url
+    family = _address_family(url)
     try:
         while not stop.is_set():
-            body = _ipv4_get(current, headers).decode("utf-8", "replace")
+            body = _http_get(current, headers, family=family).decode("utf-8", "replace")
             segments, variant = _hls_targets(body, current)
             if variant:
                 current = variant
+                family = _address_family(variant)
                 continue
             fresh = [item for item in segments if item not in seen]
             if not seen and len(fresh) > 1:
@@ -431,14 +438,15 @@ def _pump_hls(url: str, headers: dict, stdin, stop: threading.Event, errors: lis
                 if stop.is_set():
                     break
                 seen.add(item)
-                stdin.write(_ipv4_get(item, headers))
+                stdin.write(_http_get(item, headers, family=family))
                 stdin.flush()
             if not fresh and stop.wait(2):
                 break
             elif fresh and stop.wait(1):
                 break
     except Exception as exc:
-        errors.append(str(exc)[:240])
+        kind = "ipv6" if family == socket.AF_INET6 else "ipv4"
+        errors.append(f"{exc} ({kind})"[:240])
     finally:
         try:
             stdin.close()

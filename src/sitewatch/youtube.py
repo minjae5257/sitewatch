@@ -52,8 +52,6 @@ def resolve_youtube(url: str) -> dict:
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": 12,
-            # 클라우드가 IPv6로 붙으면 재생 주소가 그 주소에 묶여 ffmpeg가 열지 못한다.
-            "source_address": "0.0.0.0",
             "retries": 0,
             "extractor_retries": 0,
             "fragment_retries": 0,

@@ -1,4 +1,4 @@
-from sitewatch.media import _ffmpeg_read_command, _hls_targets
+from sitewatch.media import _address_family, _ffmpeg_read_command, _hls_targets
 from sitewatch.youtube import _stream_headers, _stream_url
 
 
@@ -39,6 +39,13 @@ def test_ffmpeg_command_sends_youtube_headers():
     assert "Referer: https://www.youtube.com/" in command[command.index("-headers") + 1]
     assert "-rw_timeout" in command
     assert command[command.index("-live_start_index") + 1] == "-1"
+
+
+def test_address_family_follows_the_signed_ip():
+    import socket
+
+    assert _address_family("https://cdn.test/ip/203.0.113.5/file") == socket.AF_INET
+    assert _address_family("https://cdn.test/ip/fda3:e722::1/file") == socket.AF_INET6
 
 
 def test_hls_targets_keep_the_media_segments_and_pick_a_variant():
