@@ -33,9 +33,12 @@ class YoloeDetector:
     """YOLOE 텍스트 프롬프트로 사람과 중장비를 찾고 ByteTrack으로 ID를 유지한다."""
 
     def __init__(self, config: dict):
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
         import torch
         from ultralytics import YOLOE
 
+        torch.set_num_threads(1)
         self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
         model_key = "gpu" if self.device.startswith("cuda") else "cpu"
         self.names = [str(name) for name in config["classes"]]
@@ -56,10 +59,18 @@ class YoloeDetector:
         try:
             # 가중치와 텍스트 인코더는 models/ 에 받는다.
             self.model = YOLOE(str(weight_path if weight_path.exists() else weight_name))
-            text_embeddings = self.model.get_text_pe(self.names)
-            self.model.set_classes(self.names, text_embeddings)
+            prompt_path = _prompt_path(config, weight_name)
+            if prompt_path.exists():
+                # 미리 계산한 임베딩이면 572MB 텍스트 인코더를 올리지 않는다.
+                self.model.load_prompt_embeddings(prompt_path)
+            else:
+                text_embeddings = self.model.get_text_pe(self.names)
+                self.model.set_classes(self.names, text_embeddings)
         finally:
             os.chdir(previous)
+        loaded = _class_names(self.model.names)
+        if loaded != self.names:
+            raise ValueError(f"프롬프트 클래스 {loaded} 가 설정 {self.names} 와 다릅니다.")
 
     def detect(self, frame) -> list[Detection]:
         """추적 ID 없이 크기 측정용으로 한 프레임만 검출한다."""
@@ -129,6 +140,19 @@ class YoloeDetector:
                 )
             )
         return detections
+
+
+def _prompt_path(config: dict, weight_name: str) -> Path:
+    stem = Path(weight_name).stem
+    if stem.endswith("-seg"):
+        stem = stem[: -len("-seg")]
+    return Path(config["_root"]) / "config" / f"{stem}-prompt.npz"
+
+
+def _class_names(names) -> list[str]:
+    if isinstance(names, dict):
+        return [str(names[key]) for key in sorted(names)]
+    return [str(name) for name in names]
 
 
 def _to_numpy(value) -> np.ndarray:
