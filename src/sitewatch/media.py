@@ -380,11 +380,19 @@ def _http_get(url: str, headers: dict, timeout: float = 15, limit: int = 8_000_0
             return response.read(limit)
 
 
+def _open_failure(exc: Exception) -> str:
+    text = str(exc)
+    blocked = ("403", "Forbidden", "No address associated", "Network is unreachable")
+    if any(token in text for token in blocked):
+        return "유튜브가 이 사이트 서버의 접속을 막아 영상을 받지 못했습니다."
+    return text[:240]
+
+
 def _is_hls_playlist(url: str, headers: dict) -> bool:
     try:
         body = _http_get(url, headers, timeout=12, limit=256, family=_address_family(url))
     except Exception as exc:
-        raise RuntimeError(f"재생 목록을 받지 못했습니다: {exc}") from exc
+        raise RuntimeError(_open_failure(exc)) from exc
     return body.lstrip().startswith(b"#EXTM3U")
 
 
@@ -445,8 +453,7 @@ def _pump_hls(url: str, headers: dict, stdin, stop: threading.Event, errors: lis
             elif fresh and stop.wait(1):
                 break
     except Exception as exc:
-        kind = "ipv6" if family == socket.AF_INET6 else "ipv4"
-        errors.append(f"{exc} ({kind})"[:240])
+        errors.append(_open_failure(exc))
     finally:
         try:
             stdin.close()
