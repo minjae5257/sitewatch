@@ -1,4 +1,4 @@
-from sitewatch.media import _ffmpeg_read_command
+from sitewatch.media import _ffmpeg_read_command, _hls_targets
 from sitewatch.youtube import _stream_headers, _stream_url
 
 
@@ -39,6 +39,19 @@ def test_ffmpeg_command_sends_youtube_headers():
     assert "Referer: https://www.youtube.com/" in command[command.index("-headers") + 1]
     assert "-rw_timeout" in command
     assert command[command.index("-live_start_index") + 1] == "-1"
+
+
+def test_hls_targets_keep_the_media_segments_and_pick_a_variant():
+    segments, variant = _hls_targets("#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.test/a.ts\n", "https://cdn.test/p.m3u8")
+    assert segments == ["https://cdn.test/a.ts"]
+    assert variant is None
+    segments, variant = _hls_targets(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=426x240\nlow.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=640x360\nmid.m3u8\n",
+        "https://cdn.test/master.m3u8",
+    )
+    assert segments == []
+    assert variant == "https://cdn.test/mid.m3u8"
 
 
 def test_live_prefers_hls_over_a_fragment_url():

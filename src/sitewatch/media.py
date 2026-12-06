@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import urllib.parse
+import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
@@ -180,15 +184,27 @@ class _FfmpegCapture:
         self.width, self.height = 640, 360
         self.fps = 4.0
         self._stderr: list[bytes] = []
-        command = _ffmpeg_read_command(ffmpeg, url, self.headers, self.width, self.height, self.fps)
-        self._proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._errors: list[str] = []
+        self._stop = threading.Event()
+        hls = _is_hls_playlist(url, self.headers)
+        if hls:
+            command = _ffmpeg_pipe_command(ffmpeg, self.width, self.height, self.fps)
+            self._proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            threading.Thread(
+                target=_pump_hls,
+                args=(url, self.headers, self._proc.stdin, self._stop, self._errors),
+                daemon=True,
+            ).start()
+        else:
+            command = _ffmpeg_read_command(ffmpeg, url, self.headers, self.width, self.height, self.fps)
+            self._proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self._pending = None
         threading.Thread(target=_drain_stderr, args=(self._proc.stderr, self._stderr), daemon=True).start()
         self._frame_bytes = self.width * self.height * 3
         raw = _read_exact(self._proc.stdout, self._frame_bytes, timeout=25)
         if raw is None or len(raw) < self._frame_bytes:
             self.release()
-            reason = _stderr_text(self._stderr) or "재생 주소를 읽는 데 너무 오래 걸립니다."
+            reason = _first_error(self._errors) or _stderr_text(self._stderr) or "재생 주소를 읽는 데 너무 오래 걸립니다."
             raise RuntimeError(f"영상을 열 수 없습니다: {reason}")
         self._pending = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
 
@@ -217,7 +233,13 @@ class _FfmpegCapture:
         return 0
 
     def release(self) -> None:
+        self._stop.set()
         proc = self._proc
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -260,6 +282,37 @@ def _read_exact(pipe, size: int, timeout: float) -> bytes | None:
     return raw if isinstance(raw, bytes) else None
 
 
+def _ffmpeg_pipe_command(ffmpeg: str, width: int, height: int, fps: float) -> list[str]:
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-fflags",
+        "nobuffer",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        "-an",
+        "-sn",
+        "-vf",
+        f"scale={width}:{height}",
+        "-r",
+        str(fps),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "pipe:1",
+    ]
+
+
 def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, height: int, fps: float) -> list[str]:
     return [
         ffmpeg,
@@ -292,6 +345,109 @@ def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, heigh
         "bgr24",
         "pipe:1",
     ]
+
+
+_DNS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _force_ipv4_dns():
+    """유튜브가 재생 주소를 발급한 IP와 같은 IPv4로 조각을 받는다."""
+    with _DNS_LOCK:
+        original = socket.getaddrinfo
+
+        def ipv4_only(host, port, family=0, socktype=0, proto=0, flags=0):
+            if family in (0, socket.AF_UNSPEC, socket.AF_INET6):
+                family = socket.AF_INET
+            return original(host, port, family, socktype, proto, flags)
+
+        socket.getaddrinfo = ipv4_only
+        try:
+            yield
+        finally:
+            socket.getaddrinfo = original
+
+
+def _ipv4_get(url: str, headers: dict, timeout: float = 15, limit: int = 8_000_000) -> bytes:
+    request = urllib.request.Request(url, headers=headers)
+    with _force_ipv4_dns():
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read(limit)
+
+
+def _is_hls_playlist(url: str, headers: dict) -> bool:
+    try:
+        body = _ipv4_get(url, headers, timeout=12, limit=256)
+    except Exception as exc:
+        raise RuntimeError(f"재생 목록을 받지 못했습니다: {exc}") from exc
+    return body.lstrip().startswith(b"#EXTM3U")
+
+
+def _hls_targets(text: str, base: str) -> tuple[list[str], str | None]:
+    """미디어 재생목록이면 조각 주소, 마스터 재생목록이면 360p에 가까운 변형 주소를 고른다."""
+    if "#EXT-X-STREAM-INF" in text:
+        best_url = None
+        best_score = None
+        height = None
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("#EXT-X-STREAM-INF"):
+                height = None
+                marker = "RESOLUTION="
+                if marker in line:
+                    resolution = line.split(marker, 1)[1].split(",", 1)[0]
+                    if "x" in resolution:
+                        height_text = resolution.split("x", 1)[1]
+                        height = int(height_text) if height_text.isdigit() else None
+            elif line and not line.startswith("#"):
+                score = abs((height or 10000) - 360)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_url = urllib.parse.urljoin(base, line)
+                height = None
+        return [], best_url
+    segments = [
+        urllib.parse.urljoin(base, line.strip())
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    return segments, None
+
+
+def _pump_hls(url: str, headers: dict, stdin, stop: threading.Event, errors: list[str]) -> None:
+    seen: set[str] = set()
+    current = url
+    try:
+        while not stop.is_set():
+            body = _ipv4_get(current, headers).decode("utf-8", "replace")
+            segments, variant = _hls_targets(body, current)
+            if variant:
+                current = variant
+                continue
+            fresh = [item for item in segments if item not in seen]
+            if not seen and len(fresh) > 1:
+                fresh = fresh[-1:]
+            for item in fresh:
+                if stop.is_set():
+                    break
+                seen.add(item)
+                stdin.write(_ipv4_get(item, headers))
+                stdin.flush()
+            if not fresh and stop.wait(2):
+                break
+            elif fresh and stop.wait(1):
+                break
+    except Exception as exc:
+        errors.append(str(exc)[:240])
+    finally:
+        try:
+            stdin.close()
+        except OSError:
+            pass
+
+
+def _first_error(errors: list[str]) -> str:
+    return errors[0] if errors else ""
 
 
 def _drain_stderr(pipe, bucket: list[bytes]) -> None:
