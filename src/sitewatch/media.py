@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 import socket
 import subprocess
 import tempfile
@@ -485,16 +486,85 @@ def _stderr_text(lines: list[bytes]) -> str:
     return text.splitlines()[-1][:240]
 
 
+class _PreviewCapture:
+    """영상 스트림이 막히면 유튜브 미리보기 이미지를 화면으로 쓴다."""
+
+    def __init__(self, video_id: str):
+        self.video_id = video_id
+        self.fps = 0.2
+        self._frame = self._fetch()
+        self._fresh = self._frame is not None
+        if self._frame is None:
+            raise RuntimeError("방송 미리보기를 받지 못했습니다.")
+        self.width = int(self._frame.shape[1])
+        self.height = int(self._frame.shape[0])
+
+    def _fetch(self):
+        url = f"https://i.ytimg.com/vi/{self.video_id}/hqdefault_live.jpg?sqp={int(time.time())}"
+        try:
+            data = _http_get(url, {"User-Agent": "Mozilla/5.0"}, timeout=12, family=socket.AF_INET)
+        except Exception:
+            return None
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None or image.size == 0:
+            return None
+        return image
+
+    def read(self):
+        if self._fresh:
+            self._fresh = False
+            return True, self._frame.copy()
+        time.sleep(8)
+        fetched = self._fetch()
+        if fetched is not None:
+            self._frame = fetched
+        return True, self._frame.copy()
+
+    def get(self, prop):
+        if prop == cv2.CAP_PROP_FPS:
+            return self.fps
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return 0
+        if prop == cv2.CAP_PROP_FRAME_WIDTH:
+            return self.width
+        if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+            return self.height
+        return 0
+
+    def release(self) -> None:
+        return None
+
+
+def _preview_capture(url: str):
+    from sitewatch.youtube import video_id
+
+    found = video_id(url)
+    if not found:
+        return None
+    try:
+        return _PreviewCapture(found)
+    except RuntimeError:
+        return None
+
+
 class Capture:
     def __init__(self, source, headers: dict | None = None):
         self.source = source
         self.headers = headers or {}
         self.tmp: Path | None = None
+        self.preview = False
         self.cap = self._open(source)
+        self.preview = isinstance(self.cap, _PreviewCapture)
 
     def _open(self, source):
         if _is_url(source) and ffmpeg_executable():
-            return _FfmpegCapture(str(source), self.headers)
+            try:
+                return _FfmpegCapture(str(source), self.headers)
+            except RuntimeError as exc:
+                preview = _preview_capture(str(source))
+                if preview is None:
+                    raise exc
+                return preview
         if isinstance(source, int):
             capture = cv2.VideoCapture(source, cv2.CAP_DSHOW)
             if not capture.isOpened():
@@ -551,6 +621,7 @@ def parse_source(value):
 
 def first_frame(source, headers: dict | None = None) -> np.ndarray:
     with Capture(parse_source(source), headers=headers) as capture:
+        first_frame.used_preview = bool(getattr(capture, "preview", False))
         ok, frame = capture.read()
     if not ok or frame is None:
         raise RuntimeError("첫 프레임을 읽지 못했습니다.")

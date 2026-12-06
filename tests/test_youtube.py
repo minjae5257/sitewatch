@@ -1,5 +1,5 @@
 from sitewatch.media import _address_family, _ffmpeg_read_command, _hls_targets
-from sitewatch.youtube import _stream_headers, _stream_url
+from sitewatch.youtube import _stream_headers, _stream_url, video_id
 
 
 def test_stream_url_prefers_720p_live_stream():
@@ -39,6 +39,12 @@ def test_ffmpeg_command_sends_youtube_headers():
     assert "Referer: https://www.youtube.com/" in command[command.index("-headers") + 1]
     assert "-rw_timeout" in command
     assert command[command.index("-live_start_index") + 1] == "-1"
+
+
+def test_video_id_reads_live_links_and_stream_urls():
+    assert video_id("https://www.youtube.com/live/MRQlXXj8Spg?si=abc") == "MRQlXXj8Spg"
+    assert video_id("https://youtu.be/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert video_id("https://manifest.googlevideo.com/id/MRQlXXj8Spg.1/itag/93") == "MRQlXXj8Spg"
 
 
 def test_address_family_follows_the_signed_ip():

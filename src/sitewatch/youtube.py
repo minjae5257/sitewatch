@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 
 def prepare_source(value):
     from sitewatch.media import parse_source
@@ -14,6 +16,14 @@ def prepare_source(value):
 def is_youtube(value: str) -> bool:
     text = str(value).strip().lower()
     return "youtube.com/" in text or "youtu.be/" in text
+
+
+_VIDEO_ID = re.compile(r"(?:youtu\.be/|/live/|/embed/|/shorts/|[?&]v=|/id/)([A-Za-z0-9_-]{6,})")
+
+
+def video_id(value: str) -> str | None:
+    match = _VIDEO_ID.search(str(value))
+    return match.group(1) if match else None
 
 
 class _QuietLogger:

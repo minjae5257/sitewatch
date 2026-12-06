@@ -21,7 +21,7 @@ from sitewatch.live import LiveSession, live_imgsz
 from sitewatch.media import Capture, first_frame
 from sitewatch.pipeline import Pipeline, analyze_source
 from sitewatch.speech import drain_voice_files, play_phrases, spoken_alerts, stop_voice, wait_voice, warm_voice
-from sitewatch.youtube import is_youtube, prepare_source
+from sitewatch.youtube import is_youtube, prepare_source, video_id
 
 CONFIG = load_config()
 POINT_NAMES = ["좌상", "우상", "우하", "좌하"]
@@ -627,6 +627,16 @@ def _video_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
         st.session_state.snap_source = "file"
 
 
+def _show_youtube_embed(url: str) -> None:
+    if not st.session_state.get("youtube_preview"):
+        return
+    found = video_id(url) or video_id(str(st.session_state.get("snap_id") or ""))
+    if not found:
+        return
+    st.caption("영상 스트림은 이 서버에서 막혀 있습니다. 방송은 브라우저에서 재생하고, 분석은 미리보기 화면으로 합니다. 분석 화면은 실제보다 늦게 바뀝니다.")
+    components.iframe(f"https://www.youtube.com/embed/{found}", height=360)
+
+
 def _youtube_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
     st.subheader("유튜브")
     st.caption("실시간 방송은 분석을 멈추면 결과가 저장됩니다. 일반 영상은 끝까지 분석한 뒤 평면도, 해설, 다운로드가 나옵니다.")
@@ -638,6 +648,7 @@ def _youtube_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
     with right:
         if st.button("실시간 분석 시작", type="primary"):
             _start_youtube(url, calibration_mode, overlay, sound)
+    _show_youtube_embed(url)
     _show_calibration_board("youtube", calibration_mode)
     if st.session_state.get("live_on"):
         _live_view(calibration_mode)
@@ -657,6 +668,7 @@ def _grab_youtube_frame(url: str) -> None:
             st.session_state.snap_source = "youtube"
             st.session_state.snap_id = text
             st.session_state.youtube_title = info["title"] if info else ""
+            st.session_state.youtube_preview = bool(getattr(first_frame, "used_preview", False))
     except RuntimeError as exc:
         st.error(str(exc))
         return
@@ -679,6 +691,7 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) 
             _analyze_youtube(source, calibration_mode, overlay, sound, headers)
             return
         capture = Capture(source, headers=headers)
+        st.session_state.youtube_preview = bool(getattr(capture, "preview", False))
     except RuntimeError as exc:
         st.error(str(exc))
         return
