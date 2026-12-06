@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    html, body { margin: 0; padding: 0; background: transparent; font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
+    #wrap { position: relative; width: 100%; }
+    canvas { display: block; width: 100%; height: auto; touch-action: none; }
+    #hint { margin: 8px 2px 2px; color: #314056; font-size: 14px; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <div id="wrap"><canvas id="board"></canvas></div>
+  <p id="hint"></p>
+  <script>
+    const RENDER = "streamlit:render";
+    const canvas = document.getElementById("board");
+    const hint = document.getElementById("hint");
+    const ctx = canvas.getContext("2d");
+
+    let args = null;
+    let imageId = null;
+    let image = new Image();
+    let imageReady = false;
+    let points = [];
+    let dragIndex = -1;
+    let rendered = false;
+
+    function post(type, extra) {
+      window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, extra), "*");
+    }
+
+    function sendHeight() {
+      post("streamlit:setFrameHeight", { height: Math.ceil(document.body.scrollHeight) });
+    }
+
+    function ready() {
+      post("streamlit:componentReady", { apiVersion: 1 });
+    }
+
+    window.addEventListener("message", (event) => {
+      const data = event.data;
+      if (!data || data.type !== RENDER) return;
+      rendered = true;
+      onRender(data.args || {});
+    });
+
+    ready();
+    const readyTimer = setInterval(() => {
+      if (rendered) {
+        clearInterval(readyTimer);
+        return;
+      }
+      ready();
+    }, 200);
+
+    function onRender(next) {
+      args = next;
+      hint.textContent = next.hint || "";
+      const nextId = next.imageId || "";
+      if (nextId !== imageId) {
+        imageId = nextId;
+        points = (next.points || []).map((point) => ({
+          name: point.name,
+          x: Number(point.x),
+          y: Number(point.y),
+        }));
+        imageReady = false;
+        image = new Image();
+        image.onload = () => {
+          imageReady = true;
+          draw();
+          sendHeight();
+        };
+        image.src = next.image || "";
+      } else if (imageReady) {
+        draw();
+      }
+      sendHeight();
+    }
+
+    function layout() {
+      const width = Math.max(280, document.getElementById("wrap").clientWidth || 640);
+      const imageWidth = Number(args.imageWidth) || image.naturalWidth || 1;
+      const imageHeight = Number(args.imageHeight) || image.naturalHeight || 1;
+      const height = Math.max(1, Math.round(width * imageHeight / imageWidth));
+      const ratio = window.devicePixelRatio || 1;
+      const nextWidth = Math.round(width * ratio);
+      const nextHeight = Math.round(height * ratio);
+      if (canvas.width === nextWidth && canvas.height === nextHeight) return;
+      canvas.style.width = width + "px";
+      canvas.style.height = height + "px";
+      canvas.width = nextWidth;
+      canvas.height = nextHeight;
+    }
+
+    function toBitmap(point) {
+      const imageWidth = Number(args.imageWidth) || 1;
+      const imageHeight = Number(args.imageHeight) || 1;
+      return {
+        x: point.x / imageWidth * canvas.width,
+        y: point.y / imageHeight * canvas.height,
+      };
+    }
+
+    function draw() {
+      if (!imageReady || !args) return;
+      layout();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const screen = points.map(toBitmap);
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      if (screen.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(screen[0].x, screen[0].y);
+        for (let index = 1; index < screen.length; index += 1) ctx.lineTo(screen[index].x, screen[index].y);
+        if (args.closed && screen.length === 4) ctx.closePath();
+        ctx.strokeStyle = "#ffdc00";
+        ctx.lineWidth = Math.max(2, canvas.width / 480);
+        ctx.stroke();
+      }
+      const radius = Math.max(7, canvas.width / 140);
+      screen.forEach((point, index) => {
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = "#e62828";
+        ctx.fill();
+        ctx.lineWidth = Math.max(2, radius / 4);
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        const label = (index + 1) + " " + (points[index].name || "");
+        ctx.font = "700 " + Math.max(16, radius * 1.7) + "px Malgun Gothic, sans-serif";
+        ctx.lineWidth = Math.max(3, radius / 3);
+        ctx.strokeStyle = "#172033";
+        ctx.strokeText(label, point.x + radius + 4, point.y - radius - 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(label, point.x + radius + 4, point.y - radius - 2);
+      });
+    }
+
+    function eventToImage(event) {
+      const rect = canvas.getBoundingClientRect();
+      const imageWidth = Number(args.imageWidth) || 1;
+      const imageHeight = Number(args.imageHeight) || 1;
+      const x = (event.clientX - rect.left) / Math.max(rect.width, 1) * imageWidth;
+      const y = (event.clientY - rect.top) / Math.max(rect.height, 1) * imageHeight;
+      return {
+        x: Math.max(0, Math.min(imageWidth - 1, x)),
+        y: Math.max(0, Math.min(imageHeight - 1, y)),
+      };
+    }
+
+    function hitIndex(event) {
+      const rect = canvas.getBoundingClientRect();
+      const imageWidth = Number(args.imageWidth) || 1;
+      const hit = 18 / Math.max(rect.width, 1) * imageWidth;
+      const place = eventToImage(event);
+      for (let index = points.length - 1; index >= 0; index -= 1) {
+        const dx = place.x - points[index].x;
+        const dy = place.y - points[index].y;
+        if (dx * dx + dy * dy <= hit * hit) return index;
+      }
+      return -1;
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      if (!args) return;
+      const index = hitIndex(event);
+      if (index < 0) return;
+      dragIndex = index;
+      canvas.setPointerCapture(event.pointerId);
+      canvas.style.cursor = "grabbing";
+      event.preventDefault();
+    });
+
+    canvas.addEventListener("pointermove", (event) => {
+      if (!args) return;
+      if (dragIndex < 0) {
+        canvas.style.cursor = hitIndex(event) >= 0 ? "grab" : "default";
+        return;
+      }
+      const place = eventToImage(event);
+      points[dragIndex].x = place.x;
+      points[dragIndex].y = place.y;
+      draw();
+    });
+
+    function finishDrag() {
+      if (dragIndex < 0) return;
+      dragIndex = -1;
+      canvas.style.cursor = "grab";
+      post("streamlit:setComponentValue", {
+        dataType: "json",
+        value: {
+          points: points.map((point) => [Math.round(point.x), Math.round(point.y)]),
+        },
+      });
+    }
+
+    canvas.addEventListener("pointerup", finishDrag);
+    canvas.addEventListener("pointercancel", finishDrag);
+    window.addEventListener("resize", () => {
+      if (imageReady) {
+        draw();
+        sendHeight();
+      }
+    });
+  </script>
+</body>
+</html>
