@@ -177,20 +177,20 @@ class _FfmpegCapture:
             raise RuntimeError("영상을 열 수 없습니다: ffmpeg가 없습니다.")
         self.url = url
         self.headers = {str(key): str(value) for key, value in (headers or {}).items() if value}
-        self.width, self.height = _stream_size(ffmpeg, url, self.headers)
-        self.fps = 8.0
+        self.width, self.height = 640, 360
+        self.fps = 4.0
         self._stderr: list[bytes] = []
         command = _ffmpeg_read_command(ffmpeg, url, self.headers, self.width, self.height, self.fps)
         self._proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self._pending = None
         threading.Thread(target=_drain_stderr, args=(self._proc.stderr, self._stderr), daemon=True).start()
         self._frame_bytes = self.width * self.height * 3
-        ok, frame = self.read()
-        if not ok or frame is None:
-            reason = _stderr_text(self._stderr) or "재생 주소를 읽지 못했습니다."
+        raw = _read_exact(self._proc.stdout, self._frame_bytes, timeout=12)
+        if raw is None or len(raw) < self._frame_bytes:
+            reason = _stderr_text(self._stderr) or "재생 주소를 읽는 데 너무 오래 걸립니다."
             self.release()
             raise RuntimeError(f"영상을 열 수 없습니다: {reason}")
-        self._pending = frame
+        self._pending = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
 
     def read(self):
         if self._pending is not None:
@@ -199,7 +199,7 @@ class _FfmpegCapture:
             return True, frame
         if self._proc.stdout is None:
             return False, None
-        raw = self._proc.stdout.read(self._frame_bytes)
+        raw = _read_exact(self._proc.stdout, self._frame_bytes, timeout=8)
         if raw is None or len(raw) < self._frame_bytes:
             return False, None
         frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
@@ -242,42 +242,22 @@ def _header_args(headers: dict) -> list[str]:
     return args
 
 
-def _stream_size(ffmpeg: str, url: str, headers: dict) -> tuple[int, int]:
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe:
-        command = [
-            ffprobe,
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=s=x:p=0",
-            *_header_args(headers),
-            url,
-        ]
+def _read_exact(pipe, size: int, timeout: float) -> bytes | None:
+    box: dict = {}
+
+    def worker() -> None:
         try:
-            result = subprocess.run(command, capture_output=True, check=False, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            result = None
-        if result is not None and result.returncode == 0:
-            text = result.stdout.decode("utf-8", "replace").strip().splitlines()
-            if text and "x" in text[0]:
-                width_text, height_text = text[0].split("x", 1)
-                if width_text.isdigit() and height_text.isdigit():
-                    return _fit_size(int(width_text), int(height_text))
-    return 960, 540
+            box["raw"] = pipe.read(size)
+        except Exception as exc:
+            box["err"] = exc
 
-
-def _fit_size(width: int, height: int, max_width: int = 960) -> tuple[int, int]:
-    width = max(2, int(width))
-    height = max(2, int(height))
-    if width > max_width:
-        height = max(2, int(round(height * max_width / width)))
-        width = max_width
-    return width - width % 2, height - height % 2
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        return None
+    raw = box.get("raw")
+    return raw if isinstance(raw, bytes) else None
 
 
 def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, height: int, fps: float) -> list[str]:
@@ -287,12 +267,8 @@ def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, heigh
         "-loglevel",
         "error",
         "-nostdin",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "5",
+        "-rw_timeout",
+        "8000000",
         *_header_args(headers),
         "-i",
         url,

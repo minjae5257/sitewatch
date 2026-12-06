@@ -40,8 +40,8 @@ def resolve_youtube(url: str) -> dict:
     # 웹 클라이언트는 "The page needs to be reloaded"로 거절된다.
     # 안드로이드 클라이언트는 실시간 방송의 HLS 주소를 주고, OpenCV가 그 주소를 읽는다.
     attempts = (
-        {"youtube": {"player_client": ["ios", "tv", "android_vr"]}},
-        {"youtube": {"player_client": ["android", "web_safari", "mweb"]}},
+        {"youtube": {"player_client": ["android"]}},
+        {"youtube": {"player_client": ["ios"]}},
         None,
     )
     last_error = None
@@ -51,9 +51,13 @@ def resolve_youtube(url: str) -> dict:
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "socket_timeout": 12,
+            "retries": 0,
+            "extractor_retries": 0,
+            "fragment_retries": 0,
             "logger": _QuietLogger(),
             # 실시간 방송은 영상·음성이 분리된 주소만 있다. 합본(best)을 요구하면 형식이 없다고 실패한다.
-            "format": "bv*[height<=720]/bv*/b",
+            "format": "bv*[height<=480]/bv*/b",
         }
         if extractor_args:
             options["extractor_args"] = extractor_args
@@ -104,16 +108,20 @@ def _stream_url(info: dict) -> str:
         height = int(fmt.get("height") or 10000)
         ext = str(fmt.get("ext") or "")
         protocol = str(fmt.get("protocol") or "")
+        # 실시간의 https 조각 주소는 파일이 아니라서 ffmpeg가 첫 화면을 기다리다 멈추다.
+        live = bool(info.get("is_live"))
         score = 0
         if height <= 720:
-            score += 40
+            score += 30
+        if 360 <= height <= 720:
+            score += 20
         if ext == "mp4":
-            score += 25
-        if protocol.startswith("http") and "m3u8" not in protocol:
-            score += 15
+            score += 10
         if "m3u8" in protocol:
-            score += 8
-        formats.append((score, min(height, 720), url))
+            score += 50 if live else 8
+        elif protocol.startswith("http"):
+            score += -30 if live else 25
+        formats.append((score, -min(height, 720), url))
     if formats:
         formats.sort(reverse=True)
         return formats[0][2]

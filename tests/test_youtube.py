@@ -1,4 +1,4 @@
-from sitewatch.media import _ffmpeg_read_command, _fit_size
+from sitewatch.media import _ffmpeg_read_command
 from sitewatch.youtube import _stream_headers, _stream_url
 
 
@@ -37,4 +37,15 @@ def test_ffmpeg_command_sends_youtube_headers():
     assert command[command.index("-i") + 1] == "https://example.test/live.m3u8"
     assert "phone" in command
     assert "Referer: https://www.youtube.com/" in command[command.index("-headers") + 1]
-    assert _fit_size(1920, 1080) == (960, 540)
+    assert "-rw_timeout" in command
+
+
+def test_live_prefers_hls_over_a_fragment_url():
+    info = {
+        "is_live": True,
+        "formats": [
+            {"url": "http://frag", "vcodec": "avc1", "height": 360, "ext": "mp4", "protocol": "https"},
+            {"url": "http://hls", "vcodec": "avc1", "height": 360, "ext": "mp4", "protocol": "m3u8_native"},
+        ],
+    }
+    assert _stream_url(info) == "http://hls"
