@@ -52,34 +52,99 @@ def ensure_bgr(frame: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(frame)
 
 
+def _even(value: int) -> int:
+    value = max(2, int(value))
+    return value - value % 2
+
+
 class VideoSink:
     def __init__(self, path: str | Path, fps: float, size: tuple[int, int]):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.tmp: Path | None = None
-        target = self.path
+        self.target = self.path
         if not _ascii_path(self.path):
             self.tmp = Path(tempfile.gettempdir()) / f"sitewatch_{uuid.uuid4().hex}.mp4"
-            target = self.tmp
-        width, height = int(size[0]), int(size[1])
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        self.writer = cv2.VideoWriter(str(target), fourcc, float(fps), (width, height))
+            self.target = self.tmp
+        self.size = (_even(size[0]), _even(size[1]))
+        self.fps = float(fps) if fps and fps > 0 else 30.0
+        self._sent = 0
+        self._proc: subprocess.Popen | None = None
+        self.writer = None
         self._closed = False
-        if not self.writer.isOpened():
-            raise RuntimeError(f"영상을 저장할 수 없습니다: {self.path}")
+        ffmpeg = ffmpeg_executable()
+        if ffmpeg:
+            self._proc = _open_h264_writer(ffmpeg, self.target, fps, self.size)
+        if self._proc is None:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            self.writer = cv2.VideoWriter(str(self.target), fourcc, float(fps), self.size)
+            if not self.writer.isOpened():
+                raise RuntimeError(f"영상을 저장할 수 없습니다: {self.path}")
 
     def write(self, frame: np.ndarray) -> None:
-        self.writer.write(ensure_bgr(frame))
+        image = ensure_bgr(frame)
+        if (image.shape[1], image.shape[0]) != self.size:
+            image = cv2.resize(image, self.size, interpolation=cv2.INTER_AREA)
+        image = np.ascontiguousarray(image)
+        if self._proc is not None and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write(image.tobytes())
+                self._sent += image.nbytes
+                return
+            except (BrokenPipeError, OSError):
+                self._fall_back_to_mp4v()
+        if self.writer is not None:
+            self.writer.write(image)
+
+    def _fall_back_to_mp4v(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if self._sent == 0 and self.target.exists():
+            self.target.unlink()
+        if self._sent:
+            return
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        self.writer = cv2.VideoWriter(str(self.target), fourcc, self.fps, self.size)
 
     def close(self) -> None:
         if self._closed:
             return
-        self.writer.release()
         self._closed = True
-        if self.tmp is not None:
-            if self.path.exists():
-                self.path.unlink()
-            shutil.move(str(self.tmp), str(self.path))
+        ok = True
+        if self._proc is not None:
+            if self._proc.stdin is not None:
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    ok = False
+            try:
+                code = self._proc.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                code = 1
+            ok = ok and code == 0
+        if self.writer is not None:
+            self.writer.release()
+        if self.tmp is None:
+            return
+        if not ok or not self.tmp.exists() or self.tmp.stat().st_size == 0:
+            if self.tmp.exists():
+                self.tmp.unlink()
+            return
+        if self.path.exists():
+            self.path.unlink()
+        shutil.move(str(self.tmp), str(self.path))
 
     def __enter__(self) -> VideoSink:
         return self
@@ -115,7 +180,44 @@ def _already_h264(path: Path) -> bool:
     return b"avc1" in sample or b"avcC" in sample
 
 
-def transcode_h264(path: str | Path, crf: int | None = None) -> bool:
+def _open_h264_writer(ffmpeg: str, target: Path, fps: float, size: tuple[int, int]) -> subprocess.Popen | None:
+    width, height = size
+    rate = f"{float(fps):.4f}".rstrip("0").rstrip(".")
+    command = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        rate or "30",
+        "-i",
+        "pipe:0",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(target),
+    ]
+    try:
+        return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
+def transcode_h264(path: str | Path, crf: int = 18) -> bool:
     """브라우저에서 재생되도록 mp4v 영상을 H.264로 다시 담는다."""
     ffmpeg = ffmpeg_executable()
     if not ffmpeg:
@@ -137,18 +239,21 @@ def transcode_h264(path: str | Path, crf: int | None = None) -> bool:
         "-y",
         "-i",
         str(source),
+        "-an",
         "-c:v",
         "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        str(int(crf)),
         "-pix_fmt",
         "yuv420p",
         "-vf",
         "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-movflags",
         "+faststart",
+        str(temporary),
     ]
-    if crf is not None:
-        command.extend(["-crf", str(int(crf)), "-tune", "animation"])
-    command.append(str(temporary))
     try:
         result = subprocess.run(command, capture_output=True, check=False)
     except OSError:
@@ -171,6 +276,36 @@ def transcode_h264(path: str | Path, crf: int | None = None) -> bool:
                 temporary.unlink()
             return False
     return True
+
+
+def finalize_browser_video(path: str | Path, crf: int = 18) -> str | None:
+    """브라우저가 재생하는 H.264로 맞추고, 같은 이름을 다시 쓰지 않는다."""
+    target = Path(path)
+    if not target.exists() or target.stat().st_size < 32:
+        return None
+    if not _already_h264(target):
+        transcode_h264(target, crf=crf)
+    if not target.exists() or target.stat().st_size < 32 or not _already_h264(target):
+        return None
+    final = target.with_name(f"{target.stem}-{uuid.uuid4().hex[:8]}{target.suffix}")
+    try:
+        os.replace(target, final)
+    except OSError:
+        return str(target)
+    return str(final)
+
+
+def browser_video_path(path: str | Path) -> str:
+    """한글 경로는 재생기가 열지 못하므로 영문 임시 파일로 복사한다."""
+    target = Path(path)
+    try:
+        str(target).encode("ascii")
+        return str(target)
+    except UnicodeEncodeError:
+        safe = Path(tempfile.gettempdir()) / f"sitewatch-play-{target.stat().st_mtime_ns}-{target.stat().st_size}.mp4"
+        if not safe.exists():
+            shutil.copy(target, safe)
+        return str(safe)
 
 
 class _FfmpegCapture:

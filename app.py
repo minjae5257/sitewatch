@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import html
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -20,7 +19,6 @@ from sitewatch.geometry import calibration_homography, calibration_plane, calibr
 from sitewatch.live import LiveSession, live_imgsz
 from sitewatch.media import Capture, first_frame
 from sitewatch.pipeline import Pipeline, analyze_source
-from sitewatch.speech import drain_voice_files, play_phrases, spoken_alerts, stop_voice, wait_voice, warm_voice
 from sitewatch.youtube import is_youtube, prepare_source, video_id
 
 CONFIG = load_config()
@@ -52,7 +50,6 @@ def main() -> None:
         "사람과 중장비가 겹치거나 맞닿은 자리는 히트맵으로 쌓이며, 재생이 지나도 그 장소는 지워지지 않습니다."
     )
     _init_state()
-    _install_voice()
 
     with st.sidebar:
         st.header("입력")
@@ -82,17 +79,16 @@ def main() -> None:
         st.header("기타 옵션")
         with st.container(border=True, key="side-options"):
             overlay = st.checkbox("히트맵 표시", value=True)
-            sound = _voice_toggle()
         with st.expander("위험거리 기준", expanded=False):
             st.markdown(_criteria_markdown())
 
     if source_mode == "영상 파일":
-        _video_page(calibration_mode, overlay, sound)
+        _video_page(calibration_mode, overlay)
         if st.session_state.get("show_video_result") and st.session_state.get("last_result"):
             st.divider()
             _show_result(st.session_state.last_result)
     else:
-        _youtube_page(calibration_mode, overlay, sound)
+        _youtube_page(calibration_mode, overlay)
         if st.session_state.get("show_youtube_result") and st.session_state.get("youtube_result"):
             st.divider()
             _show_result(st.session_state.youtube_result)
@@ -138,11 +134,6 @@ def _style() -> None:
         }
         section[data-testid="stSidebar"] .st-key-side-options [data-testid="stElementContainer"]:last-child {
             margin-bottom: 0;
-        }
-        section[data-testid="stSidebar"] .st-key-voice-toggle button {
-            width: 100%;
-            min-height: 2.75rem;
-            font-weight: 700;
         }
         section[data-testid="stSidebar"] .st-key-side-floor [data-testid="stElementContainer"] {
             margin-bottom: 0.15rem;
@@ -222,158 +213,6 @@ def _style() -> None:
         """,
         unsafe_allow_html=True,
     )
-
-
-_voice_hold = None
-_voice_seq = 0
-
-_VOICE_PAGE = """
-<script>
-const parent = window.parent;
-function beep() {
-  const Ctx = parent.AudioContext || parent.webkitAudioContext;
-  if (!Ctx) return;
-  if (!parent.__swCtx) parent.__swCtx = new Ctx();
-  const ctx = parent.__swCtx;
-  if (ctx.state === "suspended") ctx.resume();
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.frequency.value = 880;
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  const now = ctx.currentTime;
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(0.45, now + 0.02);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
-  osc.start(now);
-  osc.stop(now + 0.17);
-}
-if (!parent.__swClick) {
-  parent.__swClick = true;
-  parent.document.addEventListener("pointerdown", (event) => {
-    let node = event.target;
-    let text = "";
-    for (let depth = 0; node && depth < 6; depth += 1) {
-      const sample = (node.innerText || "").trim();
-      if (sample && sample.length <= 24) {
-        text = sample;
-        if (sample.indexOf("소리 듣기") >= 0 || sample.indexOf("경보 듣기") >= 0 || sample.indexOf("듣지 않기") >= 0) break;
-      }
-      node = node.parentElement;
-    }
-    if (text.indexOf("소리 듣기") >= 0 || text.indexOf("경보 듣기") >= 0) {
-      parent.__swStop = false;
-      beep();
-    } else if (text.indexOf("듣지 않기") >= 0) {
-      parent.__swQueue = [];
-      parent.__swStop = true;
-    }
-  }, true);
-}
-parent.__swQueue = parent.__swQueue || [];
-parent.__swSeq = parent.__swSeq || "";
-parent.__swPlaying = !!parent.__swPlaying;
-parent.__swToken = (parent.__swToken || 0) + 1;
-const token = parent.__swToken;
-async function playNext() {
-  if (parent.__swToken !== token || parent.__swStop || parent.__swPlaying || !parent.__swQueue.length) return;
-  const ctx = parent.__swCtx;
-  if (!ctx) return;
-  parent.__swPlaying = true;
-  const url = parent.__swQueue.shift();
-  try {
-    if (ctx.state === "suspended") await ctx.resume();
-    const response = await parent.fetch(url);
-    const raw = await response.arrayBuffer();
-    const buffer = await ctx.decodeAudioData(raw);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    source.onended = () => {
-      if (parent.__swSource === source) parent.__swSource = null;
-      parent.__swPlaying = false;
-      playNext();
-    };
-    parent.__swSource = source;
-    source.start();
-  } catch (err) {
-    parent.__swPlaying = false;
-  }
-}
-function pump() {
-  if (parent.__swToken !== token) return;
-  const flag = parent.document.getElementById("sw-voice-on");
-  if (flag && flag.textContent.trim() !== "1") {
-    parent.__swQueue = [];
-    parent.__swStop = true;
-  } else if (flag) {
-    parent.__swStop = false;
-  }
-  const box = parent.document.getElementById("sw-voice");
-  if (box) {
-    const lines = box.textContent.split("|").map((item) => item.trim()).filter(Boolean);
-    const seq = lines[0] || "";
-    if (seq && seq !== parent.__swSeq) {
-      parent.__swSeq = seq;
-      if (!parent.__swStop) parent.__swQueue.push(...lines.slice(1));
-    }
-  }
-  playNext();
-}
-parent.setInterval(pump, 200);
-</script>
-"""
-
-
-def _install_voice() -> None:
-    global _voice_hold
-    components.html(_VOICE_PAGE, height=1, scrolling=False)
-    _voice_hold = st.empty()
-
-
-def _publish_voice() -> None:
-    global _voice_seq
-    files = drain_voice_files()
-    if not files or _voice_hold is None:
-        return
-    _voice_seq += 1
-    urls = [
-        _audio_url(path, f"{_voice_seq}-{index}-{path.name}")
-        for index, path in enumerate(files)
-    ]
-    payload = html.escape("|".join([str(_voice_seq), *urls]))
-    _voice_hold.markdown(
-        f'<div id="sw-voice" style="display:none">{payload}</div>',
-        unsafe_allow_html=True,
-    )
-
-
-def _audio_url(path: Path, coordinates: str) -> str:
-    from streamlit import runtime
-
-    return runtime.get_instance().media_file_mgr.add(str(path), "audio/wav", coordinates, file_name=path.name)
-
-
-def _voice_toggle() -> bool:
-    listening = bool(st.session_state.get("voice_on"))
-    label = "듣지 않기" if listening else "소리 듣기"
-    icon = ":material/volume_up:" if listening else ":material/volume_off:"
-    if st.button(label, icon=icon, key="voice-toggle", width="stretch", type="primary" if listening else "secondary", help="켜면 위험 경보를 한국어로 읽습니다."):
-        st.session_state.voice_on = not listening
-        if listening:
-            stop_voice()
-        else:
-            warm_voice()
-        st.rerun()
-    st.markdown(
-        f'<div id="sw-voice-on" style="display:none">{1 if listening else 0}</div>',
-        unsafe_allow_html=True,
-    )
-    if listening:
-        st.caption("이 페이지를 연 기기에서 들립니다. 위험은 한국어로 읽고, 경고는 짧은 소리만 납니다.")
-    else:
-        st.caption("소리 듣기를 누르면 이 기기로 확인 소리가 납니다.")
-    return bool(st.session_state.get("voice_on"))
 
 
 def _init_state() -> None:
@@ -550,7 +389,7 @@ def _show_calibration_board(source: str, mode: str) -> None:
     _apply_board_value(value, count)
 
 
-def _video_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
+def _video_page(calibration_mode: str, overlay: bool) -> None:
     st.subheader("영상 파일")
     st.caption("분석을 시작하면 인식이 끝난 프레임 위에 겹침 히트맵이 쌓입니다. 위험이 있던 자리는 재생이 지나도 남습니다.")
     uploaded = st.file_uploader("영상", type=["mp4", "avi", "mov", "mkv"], label_visibility="collapsed")
@@ -593,7 +432,6 @@ def _video_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
             st.info(_floor_message(calibration))
         bar = st.progress(0.0, text="분석을 준비하는 중")
         screen = st.empty()
-        _prepare_voice(sound)
 
         def progress(index, total):
             if total:
@@ -603,7 +441,6 @@ def _video_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
 
         def on_frame(image, _index, _total, minimap=None):
             _show_watch(screen, image, minimap)
-            _publish_voice()
 
         try:
             summary = analyze_source(
@@ -612,7 +449,7 @@ def _video_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
                 CONFIG,
                 calibration=calibration,
                 detector=detector,
-                sound=sound,
+                sound=False,
                 overlay_heatmap=overlay,
                 progress=progress,
                 on_frame=on_frame,
@@ -620,8 +457,6 @@ def _video_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
         except Exception as exc:
             st.error(f"분석을 끝내지 못했습니다: {exc}")
             return
-        wait_voice(8)
-        _publish_voice()
         st.session_state.last_result = summary
         st.session_state.show_video_result = True
         st.session_state.snap_source = "file"
@@ -637,7 +472,7 @@ def _show_youtube_embed(url: str) -> None:
     components.iframe(f"https://www.youtube.com/embed/{found}", height=360)
 
 
-def _youtube_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
+def _youtube_page(calibration_mode: str, overlay: bool) -> None:
     st.subheader("유튜브")
     st.caption("실시간 방송은 분석을 멈추면 결과가 저장됩니다. 일반 영상은 끝까지 분석한 뒤 평면도, 해설, 다운로드가 나옵니다.")
     url = st.text_input("유튜브 주소", placeholder="https://www.youtube.com/watch?v= 또는 /live/")
@@ -647,7 +482,7 @@ def _youtube_page(calibration_mode: str, overlay: bool, sound: bool) -> None:
             _grab_youtube_frame(url)
     with right:
         if st.button("실시간 분석 시작", type="primary"):
-            _start_youtube(url, calibration_mode, overlay, sound)
+            _start_youtube(url, calibration_mode, overlay)
     _show_youtube_embed(url)
     _show_calibration_board("youtube", calibration_mode)
     if st.session_state.get("live_on"):
@@ -675,7 +510,7 @@ def _grab_youtube_frame(url: str) -> None:
     st.rerun()
 
 
-def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) -> None:
+def _start_youtube(url: str, calibration_mode: str, overlay: bool) -> None:
     text = url.strip()
     if not is_youtube(text):
         st.error("유튜브 주소를 넣어 주세요.")
@@ -688,7 +523,7 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) 
             headers = (info or {}).get("http_headers") or {}
             st.session_state.youtube_headers = headers
         if not (info and info.get("is_live")):
-            _analyze_youtube(source, calibration_mode, overlay, sound, headers)
+            _analyze_youtube(source, calibration_mode, overlay, headers)
             return
         capture = Capture(source, headers=headers)
         st.session_state.youtube_preview = bool(getattr(capture, "preview", False))
@@ -721,13 +556,12 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) 
         return
     if calibration is not None:
         st.info(_floor_message(calibration))
-    _prepare_voice(sound)
     pipeline = Pipeline(
         CONFIG,
         calibration=calibration,
         detector=detector,
         realtime=True,
-        sound=sound,
+        sound=False,
         overlay_heatmap=overlay,
     )
     try:
@@ -746,7 +580,7 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) 
     st.session_state.live_device = f"{title} · {live} · {detector.device} · {detector.weights}"
 
 
-def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: bool, headers: dict | None = None) -> None:
+def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, headers: dict | None = None) -> None:
     frame = st.session_state.get("snap") if st.session_state.get("snap_source") == "youtube" else None
     if frame is None:
         try:
@@ -769,7 +603,6 @@ def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: b
         st.info(_floor_message(calibration))
     bar = st.progress(0.0, text="분석을 준비하는 중")
     screen = st.empty()
-    _prepare_voice(sound)
 
     def progress(index, total):
         if total:
@@ -779,7 +612,6 @@ def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: b
 
     def on_frame(image, _index, _total, minimap=None):
         _show_watch(screen, image, minimap)
-        _publish_voice()
 
     try:
         summary = analyze_source(
@@ -788,7 +620,7 @@ def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: b
             CONFIG,
             calibration=calibration,
             detector=detector,
-            sound=sound,
+            sound=False,
             overlay_heatmap=overlay,
             progress=progress,
             on_frame=on_frame,
@@ -797,8 +629,6 @@ def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: b
     except Exception as exc:
         st.error(f"분석을 끝내지 못했습니다: {exc}")
         return
-    wait_voice(8)
-    _publish_voice()
     st.session_state.youtube_result = summary
     st.session_state.show_youtube_result = True
 
@@ -845,8 +675,6 @@ def _live_view(calibration_mode: str) -> None:
     if session is None:
         st.warning("유튜브 영상이 연결되어 있지 않습니다.")
         return
-    _apply_live_voice(session)
-    _publish_voice()
     view = session.snapshot()
     if view.error:
         st.error(view.error)
@@ -885,22 +713,6 @@ def _live_view(calibration_mode: str) -> None:
         st.rerun()
 
 
-def _prepare_voice(sound: bool) -> None:
-    stop_voice()
-    if sound:
-        warm_voice()
-
-
-def _apply_live_voice(session) -> None:
-    listening = bool(st.session_state.get("voice_on"))
-    pipeline = getattr(session, "pipeline", None)
-    if pipeline is not None:
-        pipeline.sound = listening
-    if st.session_state.get("voice_applied") and not listening:
-        stop_voice()
-    st.session_state.voice_applied = listening
-
-
 def _show_gaps(gaps) -> None:
     st.subheader("거리")
     if not gaps:
@@ -936,18 +748,8 @@ def _show_result(summary: dict) -> None:
         st.caption(RELATIVE_FLOOR)
     elif summary.get("floor_width_m"):
         st.caption(f"바닥 가로 {summary['floor_width_m']:.1f}m, 세로 {summary['floor_height_m']:.1f}m. 입력한 실측으로 평면도와 위험 반경을 그립니다.")
-    video = summary.get("video")
-    map_video = summary.get("minimap_video")
-    has_video = bool(video and Path(video).exists() and Path(video).stat().st_size > 0)
-    has_map_video = bool(map_video and Path(map_video).exists() and Path(map_video).stat().st_size > 0)
-    if has_video:
-        _section("분석 영상")
-        st.video(_video_data(Path(video)), format="video/mp4")
-        st.caption("인식이 끝난 영상입니다. 위험이 있던 자리는 영상 끝까지 남아 쌓입니다.")
-    if has_map_video:
-        _section("평면도 영상")
-        st.video(_video_data(Path(map_video)), format="video/mp4")
-        st.caption(_plan_caption(summary))
+    _show_player(summary.get("video"), "분석 영상", "인식이 끝난 영상입니다. 위험이 있던 자리는 영상 끝까지 남아 쌓입니다.")
+    _show_player(summary.get("minimap_video"), "평면도 영상", _plan_caption(summary))
     if summary.get("minimap"):
         _show_section(summary.get("minimap"), "평면도", _plan_caption(summary))
     _show_section(summary.get("heatmap_overlap"), "히트맵", "겹침 히트맵")
@@ -968,8 +770,12 @@ def _show_result(summary: dict) -> None:
     ]
     columns = st.columns(len(files))
     for column, (name, path, label) in zip(columns, files):
-        if path and Path(path).exists():
-            column.download_button(label, Path(path).read_bytes(), file_name=name, key=f"dl-{name}-{path}")
+        file = Path(path) if path else None
+        if file is not None and file.exists() and file.stat().st_size > 0:
+            if file.suffix == ".mp4" and file.stat().st_size > 48_000_000:
+                column.caption("영상이 커서 위 화면에서 재생합니다.")
+                continue
+            column.download_button(label, file.read_bytes(), file_name=name, key=f"dl-{name}-{path}")
 
 
 def _show_alert(summary: dict) -> None:
@@ -985,32 +791,28 @@ def _show_alert(summary: dict) -> None:
     st.write(headline)
     for line in summary.get("alert_lines") or []:
         st.write(line)
-    _hear_alert(summary)
     st.markdown("**설명**")
     st.write(summary.get("alert_reading", ""))
     st.markdown("**한계**")
     st.write(summary.get("alert_limit", ""))
 
 
-def _hear_alert(summary: dict) -> None:
-    phrases = spoken_alerts(summary.get("event_rows") or [])
-    if not phrases:
+def _show_player(path: str | None, title: str, caption: str) -> None:
+    if not path:
         return
-    listening = bool(st.session_state.get("voice_on"))
-    if st.button("경보 듣기", icon=":material/volume_up:", key="hear-alert", disabled=not listening):
-        play_phrases(phrases)
-        _publish_voice()
-    if not listening:
-        st.caption("소리 듣기를 켜면 이 기기에서 저장된 경보를 한국어로 읽습니다.")
+    file = Path(path)
+    if not file.exists() or file.stat().st_size == 0:
+        return
+    from sitewatch.media import _already_h264, browser_video_path, transcode_h264
 
-
-def _video_data(path: Path):
-    """한글 경로의 파일은 브라우저 재생기가 열지 못하므로 내용으로 넘긴다."""
-    try:
-        str(path).encode("ascii")
-    except UnicodeEncodeError:
-        return path.read_bytes()
-    return str(path)
+    if not _already_h264(file):
+        transcode_h264(file)
+    _section(title)
+    if _already_h264(file):
+        st.video(browser_video_path(file), format="video/mp4")
+        st.caption(caption)
+        return
+    st.error("영상 파일은 저장됐지만 이 브라우저에서 재생하지 못했습니다. 아래 받기로 확인해 주세요.")
 
 
 def _plan_caption(summary: dict) -> str:

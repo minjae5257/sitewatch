@@ -212,15 +212,8 @@ class LiveSession:
             self._sink.close()
         if self._map_sink is not None:
             self._map_sink.close()
-        from sitewatch.media import transcode_h264
         from sitewatch.pipeline import _write_report
 
-        video_path = self.output_dir / "annotated.mp4"
-        if video_path.exists():
-            transcode_h264(video_path)
-        map_path = self.output_dir / "minimap.mp4"
-        if map_path.exists():
-            transcode_h264(map_path, crf=16)
         calibration = self.pipeline.calibration
         if calibration is not None:
             from sitewatch.geometry import save_calibration
