@@ -837,7 +837,7 @@ def _stop_live() -> None:
     st.session_state.live_on = False
 
 
-@st.fragment(run_every=timedelta(milliseconds=200))
+@st.fragment(run_every=timedelta(seconds=1))
 def _live_view(calibration_mode: str) -> None:
     if not st.session_state.get("live_on"):
         return

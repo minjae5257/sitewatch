@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 import json
 import math
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -38,17 +37,30 @@ EVENT_FIELDS = [
 ]
 
 
-@dataclass
 class FrameResult:
-    frame: np.ndarray
-    level: str
-    pairs: list
-    new_events: list
-    new_alerts: list
-    calibrated: bool
-    notices: list[str] = field(default_factory=list)
-    minimap: np.ndarray | None = None
-    gaps: list[str] = field(default_factory=list)
+    """파이썬 3.14의 dataclass는 이 클래스에서 앱 전체를 멈춘다."""
+
+    def __init__(
+        self,
+        frame,
+        level,
+        pairs,
+        new_events,
+        new_alerts,
+        calibrated,
+        notices=None,
+        minimap=None,
+        gaps=None,
+    ):
+        self.frame = frame
+        self.level = level
+        self.pairs = pairs
+        self.new_events = new_events
+        self.new_alerts = new_alerts
+        self.calibrated = calibrated
+        self.notices = [] if notices is None else notices
+        self.minimap = minimap
+        self.gaps = [] if gaps is None else gaps
 
 
 class Pipeline:
