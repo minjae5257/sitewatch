@@ -1,7 +1,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
-numpy>=1.26
-opencv-python>=4.9
+numpy==2.5.5
+opencv-python==5.1.0.95
 PyYAML>=6.0
 pillow>=10.0
 pandas>=2.2
