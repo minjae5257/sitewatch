@@ -1,4 +1,5 @@
-from sitewatch.youtube import _stream_url
+from sitewatch.media import _ffmpeg_read_command, _fit_size
+from sitewatch.youtube import _stream_headers, _stream_url
 
 
 def test_stream_url_prefers_720p_live_stream():
@@ -10,3 +11,30 @@ def test_stream_url_prefers_720p_live_stream():
         ]
     }
     assert _stream_url(info) == "http://mid"
+
+
+def test_stream_headers_follow_the_chosen_format():
+    info = {
+        "http_headers": {"User-Agent": "top"},
+        "formats": [
+            {"url": "http://mid", "http_headers": {"User-Agent": "phone", "Referer": "https://www.youtube.com/"}},
+        ],
+    }
+    headers = _stream_headers(info, "http://mid")
+    assert headers["User-Agent"] == "phone"
+    assert headers["Referer"] == "https://www.youtube.com/"
+
+
+def test_ffmpeg_command_sends_youtube_headers():
+    command = _ffmpeg_read_command(
+        "ffmpeg",
+        "https://example.test/live.m3u8",
+        {"User-Agent": "phone", "Referer": "https://www.youtube.com/"},
+        960,
+        540,
+        8,
+    )
+    assert command[command.index("-i") + 1] == "https://example.test/live.m3u8"
+    assert "phone" in command
+    assert "Referer: https://www.youtube.com/" in command[command.index("-headers") + 1]
+    assert _fit_size(1920, 1080) == (960, 540)

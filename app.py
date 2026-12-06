@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import html
-import json
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -21,7 +20,7 @@ from sitewatch.geometry import calibration_homography, calibration_plane, calibr
 from sitewatch.live import LiveSession, live_imgsz
 from sitewatch.media import Capture, first_frame
 from sitewatch.pipeline import Pipeline, analyze_source
-from sitewatch.speech import drain_voice_files, play_phrases, replay_clips, spoken_alerts, stop_voice, wait_voice, warm_voice
+from sitewatch.speech import drain_voice_files, play_phrases, spoken_alerts, stop_voice, wait_voice, warm_voice
 from sitewatch.youtube import is_youtube, prepare_source
 
 CONFIG = load_config()
@@ -652,7 +651,9 @@ def _grab_youtube_frame(url: str) -> None:
     try:
         with st.spinner("유튜브 영상을 확인하는 중"):
             source, info = prepare_source(text)
-            st.session_state.snap = first_frame(source)
+            headers = (info or {}).get("http_headers") or {}
+            st.session_state.youtube_headers = headers
+            st.session_state.snap = first_frame(source, headers=headers)
             st.session_state.snap_source = "youtube"
             st.session_state.snap_id = text
             st.session_state.youtube_title = info["title"] if info else ""
@@ -672,10 +673,12 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) 
     try:
         with st.spinner("유튜브 재생 주소를 받는 중"):
             source, info = prepare_source(text)
+            headers = (info or {}).get("http_headers") or {}
+            st.session_state.youtube_headers = headers
         if not (info and info.get("is_live")):
-            _analyze_youtube(source, calibration_mode, overlay, sound)
+            _analyze_youtube(source, calibration_mode, overlay, sound, headers)
             return
-        capture = Capture(source)
+        capture = Capture(source, headers=headers)
     except RuntimeError as exc:
         st.error(str(exc))
         return
@@ -730,11 +733,11 @@ def _start_youtube(url: str, calibration_mode: str, overlay: bool, sound: bool) 
     st.session_state.live_device = f"{title} · {live} · {detector.device} · {detector.weights}"
 
 
-def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: bool) -> None:
+def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: bool, headers: dict | None = None) -> None:
     frame = st.session_state.get("snap") if st.session_state.get("snap_source") == "youtube" else None
     if frame is None:
         try:
-            frame = first_frame(source)
+            frame = first_frame(source, headers=headers)
         except RuntimeError as exc:
             st.error(str(exc))
             return
@@ -776,6 +779,7 @@ def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, sound: b
             overlay_heatmap=overlay,
             progress=progress,
             on_frame=on_frame,
+            headers=headers,
         )
     except Exception as exc:
         st.error(f"분석을 끝내지 못했습니다: {exc}")
@@ -921,19 +925,18 @@ def _show_result(summary: dict) -> None:
         st.caption(f"바닥 가로 {summary['floor_width_m']:.1f}m, 세로 {summary['floor_height_m']:.1f}m. 입력한 실측으로 평면도와 위험 반경을 그립니다.")
     video = summary.get("video")
     map_video = summary.get("minimap_video")
-    has_video = bool(video and Path(video).exists())
-    has_map_video = bool(map_video and Path(map_video).exists())
-    cues = _replay_cues(summary) if has_video else []
-    if has_video and has_map_video:
-        _show_synced(Path(video), Path(map_video), _plan_caption(summary), cues)
-    else:
-        if has_video:
-            _show_synced(Path(video), None, "", cues)
+    has_video = bool(video and Path(video).exists() and Path(video).stat().st_size > 0)
+    has_map_video = bool(map_video and Path(map_video).exists() and Path(map_video).stat().st_size > 0)
+    if has_video:
+        _section("분석 영상")
+        st.video(_video_data(Path(video)), format="video/mp4")
+        st.caption("인식이 끝난 영상입니다. 위험이 있던 자리는 영상 끝까지 남아 쌓입니다.")
+    if has_map_video:
+        _section("평면도 영상")
+        st.video(_video_data(Path(map_video)), format="video/mp4")
+        st.caption(_plan_caption(summary))
+    if summary.get("minimap"):
         _show_section(summary.get("minimap"), "평면도", _plan_caption(summary))
-        if summary.get("minimap") and not has_map_video:
-            st.caption("지금 보이는 평면도는 분석이 끝난 마지막 장면입니다. 점이 영상과 함께 움직이려면 분석을 다시 실행해 주세요.")
-    if has_video and not cues and (summary.get("event_rows") or []):
-        st.caption("소리 듣기를 켜면 분석 영상을 재생할 때 이 기기에서 경보가 납니다.")
     _show_section(summary.get("heatmap_overlap"), "히트맵", "겹침 히트맵")
     _show_alert(summary)
     _section("사건 목록")
@@ -988,20 +991,13 @@ def _hear_alert(summary: dict) -> None:
         st.caption("소리 듣기를 켜면 이 기기에서 저장된 경보를 한국어로 읽습니다.")
 
 
-def _media_url(path: Path, coordinates: str) -> str:
-    from streamlit import runtime
-
-    return runtime.get_instance().media_file_mgr.add(str(path), "video/mp4", coordinates, file_name=path.name)
-
-
-def _video_ratio(path: Path) -> float:
-    capture = cv2.VideoCapture(str(path))
-    width = float(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    height = float(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    capture.release()
-    if width <= 0 or height <= 0:
-        return 0.56
-    return height / width
+def _video_data(path: Path):
+    """한글 경로의 파일은 브라우저 재생기가 열지 못하므로 내용으로 넘긴다."""
+    try:
+        str(path).encode("ascii")
+    except UnicodeEncodeError:
+        return path.read_bytes()
+    return str(path)
 
 
 def _plan_caption(summary: dict) -> str:
@@ -1010,129 +1006,6 @@ def _plan_caption(summary: dict) -> str:
     if summary.get("floor_width_m"):
         return "위에서 본 평면도입니다. 점은 발 위치이고, 원은 입력한 실측 거리의 위험 반경입니다."
     return "위에서 본 평면도입니다. 점은 발 위치이고, 색이 쌓인 곳은 위험이 있던 자리입니다."
-
-
-def _replay_cues(summary: dict) -> list[dict]:
-    rows = summary.get("event_rows") or []
-    if not rows or not st.session_state.get("voice_on"):
-        return []
-    with st.spinner("영상과 함께 들을 경보를 준비합니다."):
-        clips = replay_clips(rows)
-    return [
-        {"t": round(moment, 3), "url": _audio_url(path, f"replay-{index}-{path.name}")}
-        for index, (moment, path) in enumerate(clips)
-    ]
-
-
-def _show_synced(video: Path, plan: Path | None, plan_caption: str, cues: list[dict] | None = None) -> None:
-    cues = cues or []
-    main_url = _media_url(video, f"sync-main-{video}")
-    plan_url = _media_url(plan, f"sync-plan-{plan}") if plan is not None else ""
-    ratio = _video_ratio(video) + (_video_ratio(plan) if plan is not None else 0)
-    height = int(740 * ratio + (280 if plan is not None else 140) + (56 if cues else 0))
-    cue_json = json.dumps(cues, ensure_ascii=False)
-    hold = '<button id="hold" type="button">경보 일시정지</button>' if cues else ""
-    note = "인식이 끝난 영상과 같은 비율입니다. 위험이 있던 자리는 영상 끝까지 남아 쌓입니다."
-    if cues:
-        note += " 재생하면 그 시각의 경보가 이 기기에서 나고, 경보 일시정지로 그 소리만 멈춥니다."
-    plan_block = ""
-    if plan is not None:
-        plan_block = (
-            f'<h2>평면도</h2><video id="plan" src="{plan_url}" muted playsinline></video><p>{plan_caption}</p>'
-        )
-    page = f"""
-<style>
-  html, body {{ margin: 0; background: transparent; font-family: "Malgun Gothic", sans-serif; }}
-  h2 {{ margin: 0 0 8px; font-size: 1.2rem; font-weight: 700; color: #1f2933; letter-spacing: -0.02em; }}
-  h2 + h2, video + h2 {{ margin-top: 8px; }}
-  video {{ width: 100%; display: block; border-radius: 8px; background: #111; }}
-  #plan {{ background: #f6f4ef; }}
-  p {{ margin: 8px 2px 18px; color: #31404a; font-size: 15px; line-height: 1.45; }}
-  #hold {{
-    margin: 0 0 10px; border: 1px solid #c5d0dc; background: #fff; color: #1f2933;
-    border-radius: 8px; padding: 8px 14px; font: inherit; font-weight: 700; cursor: pointer;
-  }}
-  #hold[data-paused="1"] {{ background: #b42318; color: #fff; border-color: #b42318; }}
-</style>
-{hold}
-<h2>분석 영상</h2>
-<video id="main" src="{main_url}" controls playsinline></video>
-<p>{note}</p>
-{plan_block}
-<script>
-const main = document.getElementById("main");
-const plan = document.getElementById("plan");
-const parent = window.parent;
-const cues = {cue_json};
-const fired = new Set();
-function voiceOn() {{
-  const flag = parent.document.getElementById("sw-voice-on");
-  return !!(flag && flag.textContent.trim() === "1");
-}}
-function retarget() {{
-  for (let i = 0; i < cues.length; i += 1) {{
-    if (cues[i].t < main.currentTime - 0.35) fired.add(i);
-    else fired.delete(i);
-  }}
-}}
-function stopAlert() {{
-  parent.__swQueue = [];
-  const current = parent.__swSource;
-  parent.__swSource = null;
-  parent.__swPlaying = false;
-  if (current) {{
-    current.onended = null;
-    try {{ current.stop(); }} catch (err) {{}}
-  }}
-}}
-function align() {{
-  if (!plan) return;
-  if (Math.abs(main.currentTime - plan.currentTime) > 0.08) plan.currentTime = main.currentTime;
-}}
-main.addEventListener("play", () => {{
-  if (plan) {{ plan.playbackRate = main.playbackRate; align(); plan.play(); }}
-  retarget();
-}});
-main.addEventListener("pause", () => {{ if (plan) plan.pause(); }});
-main.addEventListener("seeking", align);
-main.addEventListener("seeked", () => {{ align(); retarget(); }});
-main.addEventListener("timeupdate", () => {{
-  if (plan && !main.paused && plan.paused) plan.play();
-  if (plan && Math.abs(main.currentTime - plan.currentTime) > 0.2) align();
-  if (main.paused || parent.__swAlertPaused || !voiceOn()) return;
-  parent.__swQueue = parent.__swQueue || [];
-  cues.forEach((cue, index) => {{
-    const late = main.currentTime - cue.t;
-    if (!fired.has(index) && late >= 0 && late < 1) {{
-      fired.add(index);
-      parent.__swQueue.push(cue.url);
-    }}
-  }});
-}});
-main.addEventListener("ratechange", () => {{ if (plan) plan.playbackRate = main.playbackRate; }});
-main.addEventListener("ended", () => {{ if (plan) plan.pause(); }});
-const hold = document.getElementById("hold");
-if (hold) {{
-  if (parent.__swAlertPaused) {{
-    hold.textContent = "경보 이어 듣기";
-    hold.setAttribute("data-paused", "1");
-  }}
-  hold.addEventListener("click", () => {{
-    parent.__swAlertPaused = !parent.__swAlertPaused;
-    if (parent.__swAlertPaused) {{
-      stopAlert();
-      hold.textContent = "경보 이어 듣기";
-      hold.setAttribute("data-paused", "1");
-    }} else {{
-      hold.textContent = "경보 일시정지";
-      hold.removeAttribute("data-paused");
-      retarget();
-    }}
-  }});
-}}
-</script>
-"""
-    components.html(page, height=height, scrolling=False)
 
 
 def _show_watch(slot, frame, minimap) -> None:

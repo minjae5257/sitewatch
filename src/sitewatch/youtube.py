@@ -40,7 +40,8 @@ def resolve_youtube(url: str) -> dict:
     # 웹 클라이언트는 "The page needs to be reloaded"로 거절된다.
     # 안드로이드 클라이언트는 실시간 방송의 HLS 주소를 주고, OpenCV가 그 주소를 읽는다.
     attempts = (
-        {"youtube": {"player_client": ["android", "android_vr"]}},
+        {"youtube": {"player_client": ["ios", "tv", "android_vr"]}},
+        {"youtube": {"player_client": ["android", "web_safari", "mweb"]}},
         None,
     )
     last_error = None
@@ -78,7 +79,20 @@ def resolve_youtube(url: str) -> dict:
         "title": str(info.get("title") or "유튜브 영상"),
         "is_live": bool(info.get("is_live")),
         "webpage_url": str(info.get("webpage_url") or url),
+        "http_headers": _stream_headers(info, stream),
     }
+
+
+def _stream_headers(info: dict, url: str) -> dict:
+    """OpenCV는 이 헤더를 못 보내서 유튜브가 거절한다. ffmpeg에 넘긴다."""
+    headers = {str(key): str(value) for key, value in (info.get("http_headers") or {}).items()}
+    for fmt in info.get("formats") or []:
+        if fmt.get("url") != url:
+            continue
+        for key, value in (fmt.get("http_headers") or {}).items():
+            headers[str(key)] = str(value)
+        break
+    return headers
 
 
 def _stream_url(info: dict) -> str:

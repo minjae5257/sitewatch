@@ -127,7 +127,7 @@ def _live(args) -> int:
     print("q 종료, h 히트맵 끄기/켜기")
     started = time.perf_counter()
     try:
-        capture_cm = Capture(source)
+        capture_cm = Capture(source, headers=(info or {}).get("http_headers"))
     except RuntimeError as exc:
         print(exc)
         return 1
@@ -151,8 +151,8 @@ def _live(args) -> int:
 
 def _calibrate(args) -> int:
     try:
-        source, _info = prepare_source(args.source)
-        frame = first_frame(source)
+        source, info = prepare_source(args.source)
+        frame = first_frame(source, headers=(info or {}).get("http_headers"))
     except RuntimeError as exc:
         print(exc)
         return 1

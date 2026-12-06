@@ -253,6 +253,7 @@ def analyze_source(
     overlay_heatmap: bool = True,
     progress=None,
     on_frame=None,
+    headers: dict | None = None,
 ) -> dict:
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -264,7 +265,7 @@ def analyze_source(
         sound=sound,
         overlay_heatmap=overlay_heatmap,
     )
-    with Capture(parse_source(source)) as capture:
+    with Capture(parse_source(source), headers=headers) as capture:
         fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
         if not math.isfinite(fps) or fps < 1 or fps > 240:
             fps = 30.0

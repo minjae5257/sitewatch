@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -167,13 +168,178 @@ def transcode_h264(path: str | Path, crf: int | None = None) -> bool:
     return True
 
 
+class _FfmpegCapture:
+    """유튜브 주소는 헤더가 없으면 OpenCV가 열지 못한다. ffmpeg로 프레임을 읽는다."""
+
+    def __init__(self, url: str, headers: dict | None = None):
+        ffmpeg = ffmpeg_executable()
+        if not ffmpeg:
+            raise RuntimeError("영상을 열 수 없습니다: ffmpeg가 없습니다.")
+        self.url = url
+        self.headers = {str(key): str(value) for key, value in (headers or {}).items() if value}
+        self.width, self.height = _stream_size(ffmpeg, url, self.headers)
+        self.fps = 8.0
+        self._stderr: list[bytes] = []
+        command = _ffmpeg_read_command(ffmpeg, url, self.headers, self.width, self.height, self.fps)
+        self._proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._pending = None
+        threading.Thread(target=_drain_stderr, args=(self._proc.stderr, self._stderr), daemon=True).start()
+        self._frame_bytes = self.width * self.height * 3
+        ok, frame = self.read()
+        if not ok or frame is None:
+            reason = _stderr_text(self._stderr) or "재생 주소를 읽지 못했습니다."
+            self.release()
+            raise RuntimeError(f"영상을 열 수 없습니다: {reason}")
+        self._pending = frame
+
+    def read(self):
+        if self._pending is not None:
+            frame = self._pending
+            self._pending = None
+            return True, frame
+        if self._proc.stdout is None:
+            return False, None
+        raw = self._proc.stdout.read(self._frame_bytes)
+        if raw is None or len(raw) < self._frame_bytes:
+            return False, None
+        frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
+        return True, frame
+
+    def get(self, prop):
+        if prop == cv2.CAP_PROP_FPS:
+            return self.fps
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return 0
+        if prop == cv2.CAP_PROP_FRAME_WIDTH:
+            return self.width
+        if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+            return self.height
+        return 0
+
+    def release(self) -> None:
+        proc = self._proc
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+def _is_url(source) -> bool:
+    text = str(source)
+    return text.startswith("http://") or text.startswith("https://")
+
+
+def _header_args(headers: dict) -> list[str]:
+    user_agent = headers.get("User-Agent") or "Mozilla/5.0"
+    lines = "".join(f"{key}: {value}\r\n" for key, value in headers.items() if key.lower() != "user-agent")
+    args = ["-user_agent", user_agent]
+    if lines:
+        args.extend(["-headers", lines])
+    return args
+
+
+def _stream_size(ffmpeg: str, url: str, headers: dict) -> tuple[int, int]:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        command = [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+            *_header_args(headers),
+            url,
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, check=False, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
+            text = result.stdout.decode("utf-8", "replace").strip().splitlines()
+            if text and "x" in text[0]:
+                width_text, height_text = text[0].split("x", 1)
+                if width_text.isdigit() and height_text.isdigit():
+                    return _fit_size(int(width_text), int(height_text))
+    return 960, 540
+
+
+def _fit_size(width: int, height: int, max_width: int = 960) -> tuple[int, int]:
+    width = max(2, int(width))
+    height = max(2, int(height))
+    if width > max_width:
+        height = max(2, int(round(height * max_width / width)))
+        width = max_width
+    return width - width % 2, height - height % 2
+
+
+def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, height: int, fps: float) -> list[str]:
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+        *_header_args(headers),
+        "-i",
+        url,
+        "-an",
+        "-sn",
+        "-vf",
+        f"scale={width}:{height}",
+        "-r",
+        str(fps),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "pipe:1",
+    ]
+
+
+def _drain_stderr(pipe, bucket: list[bytes]) -> None:
+    try:
+        while True:
+            line = pipe.readline()
+            if not line:
+                break
+            bucket.append(line)
+            if len(bucket) > 20:
+                del bucket[:-20]
+    except Exception:
+        return
+
+
+def _stderr_text(lines: list[bytes]) -> str:
+    text = b"".join(lines).decode("utf-8", "replace").strip()
+    if not text:
+        return ""
+    return text.splitlines()[-1][:240]
+
+
 class Capture:
-    def __init__(self, source):
+    def __init__(self, source, headers: dict | None = None):
         self.source = source
+        self.headers = headers or {}
         self.tmp: Path | None = None
         self.cap = self._open(source)
 
     def _open(self, source):
+        if _is_url(source) and ffmpeg_executable():
+            return _FfmpegCapture(str(source), self.headers)
         if isinstance(source, int):
             capture = cv2.VideoCapture(source, cv2.CAP_DSHOW)
             if not capture.isOpened():
@@ -228,8 +394,8 @@ def parse_source(value):
     return text
 
 
-def first_frame(source) -> np.ndarray:
-    with Capture(parse_source(source)) as capture:
+def first_frame(source, headers: dict | None = None) -> np.ndarray:
+    with Capture(parse_source(source), headers=headers) as capture:
         ok, frame = capture.read()
     if not ok or frame is None:
         raise RuntimeError("첫 프레임을 읽지 못했습니다.")
