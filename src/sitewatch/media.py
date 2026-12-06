@@ -267,8 +267,6 @@ def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, heigh
         "-loglevel",
         "error",
         "-nostdin",
-        # 이 윈도우용 ffmpeg는 -4를 옵션으로 받지 못한다. 리눅스에서는 IPv6 대기로 멈추지 않게 켠다.
-        *(["-4"] if os.name != "nt" else []),
         "-rw_timeout",
         "20000000",
         "-probesize",
