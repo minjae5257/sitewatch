@@ -185,10 +185,10 @@ class _FfmpegCapture:
         self._pending = None
         threading.Thread(target=_drain_stderr, args=(self._proc.stderr, self._stderr), daemon=True).start()
         self._frame_bytes = self.width * self.height * 3
-        raw = _read_exact(self._proc.stdout, self._frame_bytes, timeout=12)
+        raw = _read_exact(self._proc.stdout, self._frame_bytes, timeout=25)
         if raw is None or len(raw) < self._frame_bytes:
-            reason = _stderr_text(self._stderr) or "재생 주소를 읽는 데 너무 오래 걸립니다."
             self.release()
+            reason = _stderr_text(self._stderr) or "재생 주소를 읽는 데 너무 오래 걸립니다."
             raise RuntimeError(f"영상을 열 수 없습니다: {reason}")
         self._pending = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
 
@@ -267,8 +267,18 @@ def _ffmpeg_read_command(ffmpeg: str, url: str, headers: dict, width: int, heigh
         "-loglevel",
         "error",
         "-nostdin",
+        # 이 윈도우용 ffmpeg는 -4를 옵션으로 받지 못한다. 리눅스에서는 IPv6 대기로 멈추지 않게 켠다.
+        *(["-4"] if os.name != "nt" else []),
         "-rw_timeout",
-        "8000000",
+        "20000000",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
+        "-fflags",
+        "nobuffer",
+        "-live_start_index",
+        "-1",
         *_header_args(headers),
         "-i",
         url,

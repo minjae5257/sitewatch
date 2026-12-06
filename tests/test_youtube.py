@@ -38,6 +38,7 @@ def test_ffmpeg_command_sends_youtube_headers():
     assert "phone" in command
     assert "Referer: https://www.youtube.com/" in command[command.index("-headers") + 1]
     assert "-rw_timeout" in command
+    assert command[command.index("-live_start_index") + 1] == "-1"
 
 
 def test_live_prefers_hls_over_a_fragment_url():
