@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import os
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
 import base64
+import gc
 import sys
 from datetime import timedelta
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+cv2.setNumThreads(1)
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -320,6 +330,12 @@ def _detector():
     return detector
 
 
+def _release_model() -> None:
+    """검출 모델은 결과 화면까지 들고 있으면 서버 메모리를 넘겨 프로세스가 죽는다."""
+    st.session_state.pop("detector", None)
+    gc.collect()
+
+
 def _frame_data_url(frame: np.ndarray) -> str:
     height, width = frame.shape[:2]
     scale = min(1.0, 1280 / float(width))
@@ -457,6 +473,9 @@ def _video_page(calibration_mode: str, overlay: bool) -> None:
         except Exception as exc:
             st.error(f"분석을 끝내지 못했습니다: {exc}")
             return
+        finally:
+            detector = None
+            _release_model()
         st.session_state.last_result = summary
         st.session_state.show_video_result = True
         st.session_state.snap_source = "file"
@@ -629,6 +648,9 @@ def _analyze_youtube(source: str, calibration_mode: str, overlay: bool, headers:
     except Exception as exc:
         st.error(f"분석을 끝내지 못했습니다: {exc}")
         return
+    finally:
+        detector = None
+        _release_model()
     st.session_state.youtube_result = summary
     st.session_state.show_youtube_result = True
 
@@ -649,6 +671,8 @@ def _finish_live() -> None:
     st.session_state.live_cap = None
     st.session_state.live_pipeline = None
     st.session_state.live_on = False
+    session = None
+    _release_model()
     if summary:
         st.session_state.youtube_result = summary
         st.session_state.show_youtube_result = True
@@ -665,6 +689,8 @@ def _stop_live() -> None:
     st.session_state.live_cap = None
     st.session_state.live_pipeline = None
     st.session_state.live_on = False
+    session = None
+    _release_model()
 
 
 @st.fragment(run_every=timedelta(seconds=1))

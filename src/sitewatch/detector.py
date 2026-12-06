@@ -33,18 +33,27 @@ class YoloeDetector:
     """YOLOE 텍스트 프롬프트로 사람과 중장비를 찾고 ByteTrack으로 ID를 유지한다."""
 
     def __init__(self, config: dict):
-        os.environ.setdefault("OMP_NUM_THREADS", "1")
-        os.environ.setdefault("MKL_NUM_THREADS", "1")
+        os.environ["OMP_NUM_THREADS"] = "1"
+        os.environ["MKL_NUM_THREADS"] = "1"
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
         import torch
         from ultralytics import YOLOE
 
         torch.set_num_threads(1)
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
+        if hasattr(torch.backends, "mkldnn"):
+            torch.backends.mkldnn.enabled = False
         self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
         model_key = "gpu" if self.device.startswith("cuda") else "cpu"
         self.names = [str(name) for name in config["classes"]]
         self.conf = float(config["model"]["confidence"])
         self.iou = float(config["model"]["iou"])
         self.imgsz = int(config["model"]["imgsz"])
+        if self.device == "cpu":
+            self.imgsz = min(self.imgsz, 416)
         self._next_id = 1
         models_dir = Path(config["_root"]) / "models"
         models_dir.mkdir(parents=True, exist_ok=True)
@@ -60,12 +69,10 @@ class YoloeDetector:
             # 가중치와 텍스트 인코더는 models/ 에 받는다.
             self.model = YOLOE(str(weight_path if weight_path.exists() else weight_name))
             prompt_path = _prompt_path(config, weight_name)
-            if prompt_path.exists():
-                # 미리 계산한 임베딩이면 572MB 텍스트 인코더를 올리지 않는다.
-                self.model.load_prompt_embeddings(prompt_path)
-            else:
-                text_embeddings = self.model.get_text_pe(self.names)
-                self.model.set_classes(self.names, text_embeddings)
+            if not prompt_path.exists():
+                raise RuntimeError("텍스트 인코더 없이 쓸 프롬프트 파일이 없습니다.")
+            # 미리 계산한 임베딩이면 572MB 텍스트 인코더를 올리지 않는다.
+            self.model.load_prompt_embeddings(prompt_path)
         finally:
             os.chdir(previous)
         loaded = _class_names(self.model.names)
